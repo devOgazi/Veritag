@@ -28,6 +28,12 @@ function getStellarExpertBase(network: string): string {
  * Webhook URLs are read from environment variables. All dispatch errors are logged
  * but never thrown, ensuring indexer event processing is never blocked by alert failures.
  */
+const RECALL_SEVERITY_LABELS: Record<number, { header: string; label: string }> = {
+  1: { header: "🚨 **CRITICAL: Product Batch Recalled** 🚨", label: "Critical" },
+  2: { header: "⚠️ **HIGH: Product Batch Recalled** ⚠️", label: "High (Functional)" },
+  3: { header: "ℹ️ **LOW: Product Batch Recalled** ℹ️", label: "Low (Cosmetic)" },
+};
+
 export class AlertService {
   private readonly discordUrl: string | undefined;
   private readonly slackUrl: string | undefined;
@@ -73,15 +79,19 @@ export class AlertService {
     const txUrl = `${this.stellarExpertBase}/tx/${event.txHash}`;
     const contractUrl = `${this.stellarExpertBase}/contract/${this.contractId}`;
     const brandDomain = context?.brandDomain ?? "Unknown";
+    const severityInfo =
+      (event.severity !== undefined ? RECALL_SEVERITY_LABELS[event.severity] : undefined) ??
+      RECALL_SEVERITY_LABELS[1]!;
 
     return [
-      "🚨 **CRITICAL: Product Batch Recalled** 🚨",
+      severityInfo.header,
       "",
-      `**Severity:** Critical`,
+      `**Severity:** ${severityInfo.label}`,
       `**Contract ID:** \`${this.contractId}\``,
       `**Brand Domain:** ${brandDomain}`,
       `**Batch ID:** \`${event.batchId}\``,
       `**Reason Hash:** \`${event.reasonHash}\``,
+      ...(event.noticeHash ? [`**Notice Hash:** \`${event.noticeHash}\``] : []),
       `**Ledger:** ${event.ledger}`,
       `**Timestamp:** ${event.createdAt}`,
       "",

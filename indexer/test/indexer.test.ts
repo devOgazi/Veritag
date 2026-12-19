@@ -5,7 +5,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { AlertService } from "../src/alerts.js";
 import { decodeRegistryEvent, type RawSorobanEvent } from "../src/decoder.js";
 import { createHealthServer, parseCliArgs } from "../src/index.js";
-import { IndexerPoller, type SorobanEventsProvider } from "../src/poller.js";
+import { IndexerPoller, RpcEventsProvider, type LedgerGap, type SorobanEventsProvider } from "../src/poller.js";
 import { InMemoryIndexerWriter, PostgresIndexerWriter } from "../src/writer.js";
 
 function scSym(s: string): xdr.ScVal {
@@ -647,5 +647,580 @@ describe("@veritag/indexer AlertService webhook dispatcher", () => {
       true,
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("maps BatchRecalled severity levels (1=Critical, 2=High/Functional, 3=Low/Cosmetic) in AlertService", async () => {
+    const alerts = new AlertService({
+      discordUrl: "https://discord.example/webhook",
+      contractId: "CCONTRACT-SEV",
+      network: "testnet",
+    });
+
+    for (const [severity, expectedLabel] of [
+      [1, "Critical"],
+      [2, "High (Functional)"],
+      [3, "Low (Cosmetic)"],
+    ] as const) {
+      fetchMock.mockClear();
+      await alerts.dispatchAlert({
+        type: "batch_recalled",
+        id: `recall-sev-${severity}`,
+        ledger: 700 + severity,
+        txHash: `tx-sev-${severity}`,
+        createdAt: "2026-02-01T00:00:00Z",
+        brand: "GBRAND-SEV",
+        batchId: "batch-sev",
+        reasonHash: "reason-sev",
+        severity,
+        noticeHash: "notice-sev",
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const body = JSON.parse(fetchMock.mock.calls[0]![1].body as string);
+      expect(body.content).toContain(`**Severity:** ${expectedLabel}`);
+      expect(body.content).toContain("notice-sev");
+    }
+  });
+});
+
+describe("@veritag/indexer #267 governance & service-center events", () => {
+  it("decodes and idempotently projects brand_action_proposed, brand_action_executed, service_center_revoked, and service_center_tier_updated", async () => {
+    const brand = Keypair.random().publicKey();
+    const caller = Keypair.random().publicKey();
+    const approver = Keypair.random().publicKey();
+    const sc = Keypair.random().publicKey();
+    const batchId = sha256("GOV-BATCH-01");
+
+    const freezeAction = xdr.ScVal.scvVec([scSym("FreezeBatch"), scBytes32(batchId)]);
+
+    const rawEvents: RawSorobanEvent[] = [
+      {
+        id: "000300-1",
+        ledger: 300,
+        txHash: "tx-sc-reg",
+        topic: [scSym("service_center_registered"), scAddr(brand), scAddr(sc)],
+        value: scMap([["authorized", xdr.ScVal.scvBool(true)]]),
+      },
+      {
+        id: "000301-1",
+        ledger: 301,
+        txHash: "tx-sc-tier",
+        topic: [scSym("service_center_tier_updated"), scAddr(brand), scAddr(sc)],
+        value: scMap([["new_tier", nativeToScVal(3, { type: "u32" })]]),
+      },
+      {
+        id: "000302-1",
+        ledger: 302,
+        txHash: "tx-sc-rev",
+        topic: [scSym("service_center_revoked"), scAddr(brand), scAddr(sc)],
+        value: scMap([]),
+      },
+      {
+        id: "000303-1",
+        ledger: 303,
+        txHash: "tx-prop",
+        topic: [
+          scSym("brand_action_proposed"),
+          scAddr(brand),
+          nativeToScVal(7, { type: "u32" }),
+        ],
+        value: scMap([
+          ["caller", scAddr(caller)],
+          ["action", freezeAction],
+        ]),
+      },
+      {
+        id: "000304-1",
+        ledger: 304,
+        txHash: "tx-exec",
+        topic: [
+          scSym("brand_action_executed"),
+          scAddr(brand),
+          nativeToScVal(7, { type: "u32" }),
+        ],
+        value: scMap([
+          ["action", freezeAction],
+          ["approvals", xdr.ScVal.scvVec([scAddr(caller), scAddr(approver)])],
+        ]),
+      },
+    ];
+
+    const decoded = rawEvents.map((e) => decodeRegistryEvent(e)!);
+    expect(decoded.map((d) => d.type)).toEqual([
+      "service_center_registered",
+      "service_center_tier_updated",
+      "service_center_revoked",
+      "brand_action_proposed",
+      "brand_action_executed",
+    ]);
+
+    const memWriter = new InMemoryIndexerWriter();
+    for (const ev of decoded) {
+      const res = await memWriter.applyEvent(ev, true);
+      expect(res.applied).toBe(true);
+      // Idempotent replay
+      const dup = await memWriter.applyEvent(ev, true);
+      expect(dup.applied).toBe(false);
+    }
+
+    const scState = memWriter.serviceCenters.get(`${brand}:${sc}`);
+    expect(scState).toEqual({
+      brand,
+      serviceCenter: sc,
+      authorized: false,
+      tier: 3,
+    });
+
+    const proposal = memWriter.brandProposals.get(`${brand}:7`);
+    expect(proposal?.executed).toBe(true);
+    expect(proposal?.caller).toBe(caller);
+    expect(proposal?.approvals).toEqual([caller, approver]);
+    expect(proposal?.action).toEqual(["FreezeBatch", batchId.toString("hex")]);
+
+    const executedSql: string[] = [];
+    const mockClient = {
+      query: async (sql: string) => {
+        executedSql.push(sql.trim());
+        return { rowCount: 1, rows: [{ id: "ok" }] };
+      },
+      release: () => {},
+    };
+    const mockPool = {
+      connect: async () => mockClient,
+      query: async () => ({ rowCount: 0, rows: [] }),
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const pgWriter = new PostgresIndexerWriter(mockPool);
+    for (const ev of decoded) {
+      await pgWriter.applyEvent(ev, true);
+    }
+    expect(executedSql.some((s) => s.includes("SET authorized = FALSE"))).toBe(true);
+    expect(executedSql.some((s) => s.includes("SET tier = EXCLUDED.tier"))).toBe(true);
+    expect(executedSql.filter((s) => s.includes("INSERT INTO brand_proposals")).length).toBe(2);
+  });
+});
+
+describe("@veritag/indexer #266 lifecycle events & missing event fields", () => {
+  it("decodes warranty_extended, unit_retired, batch_frozen, batch_unfrozen, batch_transfer_limit_updated, and optional fields", async () => {
+    const brand = Keypair.random().publicKey();
+    const owner = Keypair.random().publicKey();
+    const nextOwner = Keypair.random().publicKey();
+    const batchId = sha256("BATCH-266");
+    const root = sha256("ROOT-266");
+    const metadataCid = sha256("CID-266");
+    const unitId = sha256("UNIT-266");
+    const certHash = sha256("CERT-266");
+    const noticeHash = sha256("NOTICE-266");
+
+    const rawEvents: RawSorobanEvent[] = [
+      {
+        id: "000400-1",
+        ledger: 400,
+        txHash: "tx-batch",
+        topic: [scSym("batch_committed"), scAddr(brand), scBytes32(batchId)],
+        value: scMap([
+          ["root", scBytes32(root)],
+          ["warranty_months", nativeToScVal(12, { type: "u32" })],
+          ["unit_count", nativeToScVal(100n, { type: "u64" })],
+          ["metadata_cid", scBytes32(metadataCid)],
+        ]),
+      },
+      {
+        id: "000401-1",
+        ledger: 401,
+        txHash: "tx-freeze",
+        topic: [scSym("batch_frozen"), scAddr(brand), scBytes32(batchId)],
+        value: scMap([]),
+      },
+      {
+        id: "000402-1",
+        ledger: 402,
+        txHash: "tx-unfreeze",
+        topic: [scSym("batch_unfrozen"), scAddr(brand), scBytes32(batchId)],
+        value: scMap([]),
+      },
+      {
+        id: "000403-1",
+        ledger: 403,
+        txHash: "tx-limit-some",
+        topic: [scSym("batch_transfer_limit_updated"), scAddr(brand), scBytes32(batchId)],
+        value: scMap([["max_transfers", nativeToScVal(0, { type: "u32" })]]),
+      },
+      {
+        id: "000404-1",
+        ledger: 404,
+        txHash: "tx-limit-none",
+        topic: [scSym("batch_transfer_limit_updated"), scAddr(brand), scBytes32(batchId)],
+        value: scMap([["max_transfers", xdr.ScVal.scvVoid()]]),
+      },
+      {
+        id: "000405-1",
+        ledger: 405,
+        txHash: "tx-act",
+        topic: [scSym("unit_activated"), scBytes32(unitId)],
+        value: scMap([
+          ["brand", scAddr(brand)],
+          ["batch_id", scBytes32(batchId)],
+          ["owner", scAddr(owner)],
+          ["warranty_expiry", nativeToScVal(1_800_000_000n, { type: "u64" })],
+        ]),
+      },
+      {
+        id: "000406-1",
+        ledger: 406,
+        txHash: "tx-ext",
+        topic: [scSym("warranty_extended"), scBytes32(unitId)],
+        value: scMap([
+          ["added_months", nativeToScVal(6, { type: "u32" })],
+          ["new_warranty_end", nativeToScVal(1_815_552_000n, { type: "u64" })],
+        ]),
+      },
+      {
+        id: "000407-1",
+        ledger: 407,
+        txHash: "tx-xfer",
+        topic: [scSym("unit_transferred"), scBytes32(unitId)],
+        value: scMap([
+          ["from", scAddr(owner)],
+          ["to", scAddr(nextOwner)],
+          ["transfer_count", nativeToScVal(1, { type: "u32" })],
+        ]),
+      },
+      {
+        id: "000408-1",
+        ledger: 408,
+        txHash: "tx-retire",
+        topic: [scSym("unit_retired"), scBytes32(unitId)],
+        value: scMap([
+          ["caller", scAddr(nextOwner)],
+          ["reason_code", nativeToScVal(2, { type: "u32" })],
+          ["cert_hash", scBytes32(certHash)],
+        ]),
+      },
+      {
+        id: "000409-1",
+        ledger: 409,
+        txHash: "tx-recall",
+        topic: [scSym("batch_recalled"), scAddr(brand), scBytes32(batchId)],
+        value: scMap([
+          ["severity", nativeToScVal(2, { type: "u32" })],
+          ["notice_hash", scBytes32(noticeHash)],
+          ["reason_hash", scBytes32(noticeHash)],
+        ]),
+      },
+    ];
+
+    const decoded = rawEvents.map((e) => decodeRegistryEvent(e)!);
+    expect(decoded[0]).toMatchObject({
+      type: "batch_committed",
+      metadataCid: metadataCid.toString("hex"),
+    });
+    expect(decoded[3]).toMatchObject({
+      type: "batch_transfer_limit_updated",
+      maxTransfers: 0,
+    });
+    expect(decoded[4]).toMatchObject({
+      type: "batch_transfer_limit_updated",
+      maxTransfers: null,
+    });
+    expect(decoded[6]).toMatchObject({
+      type: "warranty_extended",
+      addedMonths: 6,
+      newWarrantyEnd: 1_815_552_000,
+    });
+    expect(decoded[7]).toMatchObject({
+      type: "unit_transferred",
+      transferCount: 1,
+    });
+    expect(decoded[8]).toMatchObject({
+      type: "unit_retired",
+      caller: nextOwner,
+      reasonCode: 2,
+      certHash: certHash.toString("hex"),
+    });
+    expect(decoded[9]).toMatchObject({
+      type: "batch_recalled",
+      severity: 2,
+      noticeHash: noticeHash.toString("hex"),
+    });
+
+    const memWriter = new InMemoryIndexerWriter();
+    for (const ev of decoded) {
+      await memWriter.applyEvent(ev, true);
+    }
+
+    const batch = memWriter.batches.get(`${brand}:${batchId.toString("hex")}`)!;
+    expect(batch.metadataCid).toBe(metadataCid.toString("hex"));
+    expect(batch.frozen).toBe(false);
+    expect(batch.maxTransfers).toBeNull();
+    expect(batch.recalled).toBe(true);
+    expect(batch.recallSeverity).toBe(2);
+    expect(batch.noticeHash).toBe(noticeHash.toString("hex"));
+
+    const unit = memWriter.units.get(unitId.toString("hex"))!;
+    expect(unit.warrantyExpiry).toBe(1_815_552_000);
+    expect(unit.transferCount).toBe(1);
+    expect(unit.status).toBe("Retired");
+
+    const retireEdge = memWriter.provenanceEdges.find((e) => e.transitionType === "UnitRetired");
+    expect(retireEdge?.fromNode).toBe(nextOwner);
+    expect(retireEdge?.toNode).toBe("RETIRED");
+  });
+});
+
+describe("@veritag/indexer #269 RPC optimization, gap detection & pagination drain", () => {
+  it("only calls getLatestLedger() in RpcEventsProvider when neither cursor nor startLedger is provided", async () => {
+    const provider = new RpcEventsProvider("https://soroban-testnet.stellar.org");
+    const server = (provider as unknown as {
+      server: {
+        getLatestLedger: () => Promise<{ sequence: number }>;
+        getEvents: () => Promise<{ latestLedger: number; cursor: string; events: never[] }>;
+      };
+    }).server;
+
+    const getLatestSpy = vi.spyOn(server, "getLatestLedger").mockResolvedValue({ sequence: 2000 });
+    const getEventsSpy = vi.spyOn(server, "getEvents").mockResolvedValue({
+      latestLedger: 2000,
+      cursor: "c-2000",
+      events: [],
+    });
+
+    await provider.fetchEvents({ contractId: "C1", cursor: "c-100" });
+    await provider.fetchEvents({ contractId: "C1", startLedger: 1500 });
+    expect(getLatestSpy).not.toHaveBeenCalled();
+
+    await provider.fetchEvents({ contractId: "C1" });
+    expect(getLatestSpy).toHaveBeenCalledTimes(1);
+    expect(getEventsSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it("distinguishes retention/cursor errors from transient errors, emits onLedgerGap, and drains full pages immediately", async () => {
+    const brand = Keypair.random().publicKey();
+    const makeBrandEv = (ledger: number): RawSorobanEvent => ({
+      id: `000${ledger}-1`,
+      ledger,
+      txHash: `tx-${ledger}`,
+      topic: [scSym("brand_verified"), scAddr(brand)],
+      value: scMap([]),
+    });
+
+    // 1) Transient error should NOT fall back or emit gap
+    const gaps: LedgerGap[] = [];
+    const writer1 = new InMemoryIndexerWriter();
+    await writer1.saveCursor({ lastLedger: 10, lastCursor: "c-10" });
+    const transientProvider: SorobanEventsProvider = {
+      fetchEvents: vi.fn().mockRejectedValue(new Error("ECONNRESET transient failure")),
+    };
+    const poller1 = new IndexerPoller({
+      contractId: "C1",
+      provider: transientProvider,
+      writer: writer1,
+      onLedgerGap: (gap) => {
+        gaps.push(gap);
+      },
+    });
+    await expect(poller1.pollOnce()).rejects.toThrow("ECONNRESET");
+    expect(transientProvider.fetchEvents).toHaveBeenCalledTimes(1);
+    expect(gaps).toHaveLength(0);
+
+    // 2) Cursor expired + startLedger out of retention -> emits gap & recovers
+    const writer2 = new InMemoryIndexerWriter();
+    await writer2.saveCursor({ lastLedger: 50, lastCursor: "c-50" });
+    let callNum = 0;
+    const retentionProvider: SorobanEventsProvider = {
+      async fetchEvents(params) {
+        callNum++;
+        if (params.cursor === "c-50") {
+          throw new Error("cursor expired");
+        }
+        if (params.startLedger === 50) {
+          throw new Error("startLedger is outside retention window");
+        }
+        return {
+          latestLedger: 200,
+          cursor: "c-180",
+          events: [makeBrandEv(180)],
+        };
+      },
+    };
+    const poller2 = new IndexerPoller({
+      contractId: "C1",
+      provider: retentionProvider,
+      writer: writer2,
+      onLedgerGap: (gap) => {
+        gaps.push(gap);
+      },
+    });
+    const res2 = await poller2.pollOnce();
+    expect(callNum).toBe(3);
+    expect(res2.fetched).toBe(1);
+    expect(gaps).toEqual([
+      { fromLedger: 50, toLedger: 179, reason: "cursor expired" },
+    ]);
+
+    // 3) Immediate pagination drain when page.events.length === batchLimit
+    const writer3 = new InMemoryIndexerWriter();
+    let pageCalls = 0;
+    const drainProvider: SorobanEventsProvider = {
+      async fetchEvents(params) {
+        pageCalls++;
+        if (pageCalls === 1) {
+          expect(params.cursor).toBeUndefined();
+          return {
+            latestLedger: 305,
+            cursor: "c-page1",
+            events: [makeBrandEv(301), makeBrandEv(302)],
+          };
+        }
+        expect(params.cursor).toBe("c-page1");
+        return {
+          latestLedger: 305,
+          cursor: "c-page2",
+          events: [makeBrandEv(303)],
+        };
+      },
+    };
+    const poller3 = new IndexerPoller({
+      contractId: "C1",
+      provider: drainProvider,
+      writer: writer3,
+      batchLimit: 2,
+    });
+    const drainRes = await poller3.pollOnce();
+    expect(pageCalls).toBe(2);
+    expect(drainRes.fetched).toBe(3);
+  });
+});
+
+describe("@veritag/indexer #268 unfinalized reorg detection and rollback", () => {
+  it("rolls back disappeared unfinalized events and reconciles projections before advancing finality", async () => {
+    const brand = Keypair.random().publicKey();
+    const alice = Keypair.random().publicKey();
+    const bob = Keypair.random().publicKey();
+    const carol = Keypair.random().publicKey();
+    const batchId = sha256("REORG-BATCH");
+    const unitId = sha256("REORG-UNIT");
+
+    const activateEv: RawSorobanEvent = {
+      id: "000100-1",
+      ledger: 100,
+      txHash: "tx-act",
+      topic: [scSym("unit_activated"), scBytes32(unitId)],
+      value: scMap([
+        ["brand", scAddr(brand)],
+        ["batch_id", scBytes32(batchId)],
+        ["owner", scAddr(alice)],
+        ["warranty_expiry", nativeToScVal(1_900_000_000n, { type: "u64" })],
+      ]),
+    };
+
+    const orphanedTransferEv: RawSorobanEvent = {
+      id: "000107-1",
+      ledger: 107,
+      txHash: "tx-orphan",
+      topic: [scSym("unit_transferred"), scBytes32(unitId)],
+      value: scMap([
+        ["from", scAddr(alice)],
+        ["to", scAddr(bob)],
+      ]),
+    };
+
+    const canonicalTransferEv: RawSorobanEvent = {
+      id: "000107-2",
+      ledger: 107,
+      txHash: "tx-canonical",
+      topic: [scSym("unit_transferred"), scBytes32(unitId)],
+      value: scMap([
+        ["from", scAddr(alice)],
+        ["to", scAddr(carol)],
+      ]),
+    };
+
+    const writer = new InMemoryIndexerWriter();
+    const rollbackSpy = vi.spyOn(writer, "rollbackUnfinalizedFrom");
+    let poll = 0;
+
+    const provider: SorobanEventsProvider = {
+      async fetchEvents(params) {
+        poll++;
+        if (poll === 1) {
+          return {
+            latestLedger: 108,
+            cursor: "c-108",
+            events: [activateEv, orphanedTransferEv],
+          };
+        }
+        if (poll === 2) {
+          // Reorg: head regressed / canonical chain at ledger 107 replaced orphanedTransferEv
+          return {
+            latestLedger: 107,
+            cursor: "c-107",
+            events: [canonicalTransferEv],
+          };
+        }
+        // Re-index fetch from startLedger = 107
+        expect(params.startLedger).toBe(107);
+        return {
+          latestLedger: 110,
+          cursor: "c-110",
+          events: [canonicalTransferEv],
+        };
+      },
+    };
+
+    const poller = new IndexerPoller({
+      contractId: "C1",
+      provider,
+      writer,
+      confirmationLedgers: 2,
+    });
+
+    await poller.pollOnce();
+    const unitHex = unitId.toString("hex");
+    expect(writer.units.get(unitHex)?.owner).toBe(bob);
+    expect(writer.events.get("000107-1")?.finalized).toBe(false);
+
+    await poller.pollOnce();
+    expect(rollbackSpy).toHaveBeenCalledWith(107);
+    expect(writer.events.has("000107-1")).toBe(false);
+    expect(writer.events.get("000107-2")?.finalized).toBe(true);
+    expect(writer.units.get(unitHex)?.owner).toBe(carol);
+    expect(
+      writer.provenanceEdges.filter((e) => e.transitionType === "UnitTransferred").map((e) => e.toNode),
+    ).toEqual([carol]);
+  });
+
+  it("executes transactional rollback and reconciliation SQL in PostgresIndexerWriter.rollbackUnfinalizedFrom", async () => {
+    const executedSql: string[] = [];
+    const mockClient = {
+      query: async (sql: string) => {
+        executedSql.push(sql.trim());
+        if (sql.includes("FROM unit_events") && sql.includes("finalized = FALSE")) {
+          return {
+            rowCount: 1,
+            rows: [{ id: "000107-1", unit_id: "u1", brand: "b1", batch_id: "ba1" }],
+          };
+        }
+        if (sql.includes("SELECT data FROM unit_events")) {
+          return { rowCount: 0, rows: [] };
+        }
+        return { rowCount: 1, rows: [] };
+      },
+      release: () => {},
+    };
+    const mockPool = {
+      connect: async () => mockClient,
+      query: async () => ({ rowCount: 0, rows: [] }),
+      end: async () => {},
+    } as unknown as pg.Pool;
+
+    const pgWriter = new PostgresIndexerWriter(mockPool);
+    const rolledBack = await pgWriter.rollbackUnfinalizedFrom(107);
+    expect(rolledBack).toBe(1);
+    expect(executedSql.some((s) => s.includes("DELETE FROM raw_events WHERE finalized = FALSE"))).toBe(true);
+    expect(executedSql.some((s) => s.includes("DELETE FROM unit_events WHERE finalized = FALSE"))).toBe(true);
+    expect(executedSql.some((s) => s.includes("DELETE FROM unit_provenance_edges"))).toBe(true);
+    expect(executedSql.some((s) => s.includes("DELETE FROM units WHERE unit_id"))).toBe(true);
   });
 });
