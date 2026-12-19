@@ -232,8 +232,15 @@ export type DecodedRegistryEvent =
       brand: string;
       batchId: string;
       reasonHash: string;
-      severity?: number;
-      noticeHash?: string;
+    }
+  | {
+      type: "batch_frozen";
+      id: string;
+      ledger: number;
+      txHash: string;
+      createdAt: string;
+      brand: string;
+      batchId: string;
     };
 
 function toScVal(item: xdr.ScVal | string): xdr.ScVal {
@@ -252,8 +259,19 @@ function asHex(val: unknown): string {
 
 function asNumber(val: unknown): number {
   if (typeof val === "bigint") return Number(val);
-  if (typeof val === "number") return val;
-  if (typeof val === "string") return Number(val);
+  if (typeof val === "number") {
+    if (Number.isNaN(val)) {
+      throw new Error("Expected finite numeric value, got NaN");
+    }
+    return val;
+  }
+  if (typeof val === "string") {
+    const parsed = Number(val);
+    if (Number.isNaN(parsed)) {
+      throw new Error(`Expected numeric string, got ${val}`);
+    }
+    return parsed;
+  }
   throw new Error(`Expected numeric value, got ${typeof val}`);
 }
 
@@ -524,6 +542,14 @@ export function decodeRegistryEvent(raw: RawSorobanEvent): DecodedRegistryEvent 
         ...(data.notice_hash !== undefined && data.notice_hash !== null
           ? { noticeHash: asHex(data.notice_hash) }
           : {}),
+      };
+
+    case "batch_frozen":
+      return {
+        ...base,
+        type: "batch_frozen",
+        brand: String(topicsNative[1]),
+        batchId: asHex(topicsNative[2]),
       };
 
     default:
